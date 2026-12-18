@@ -1,0 +1,168 @@
+# brc
+
+brc is a Rust compiler written in C11. Its only target is the subset of Rust
+needed to bootstrap rustc 1.100.1 on x86-64 GNU/Linux. It reads a whole
+program with its dependencies and emits GNU assembler text directly.
+Neither rustc nor Cargo is a build prerequisite.
+
+## Build and test
+
+Use a C11 compiler with 128-bit integers, GNU binutils (including `as`,
+`ld` and `ar`), GNU make 4.3 or newer, a POSIX shell, grep, sed and the
+usual coreutils, including `timeout`.
+
+```sh
+make -j4
+make test
+build/brc tests/pass/control.rs -o build/control.s
+cc build/control.s -lm -o build/control
+build/control
+```
+
+The source tests use the unmodified Rust distribution, including its vendored
+crates. `make sources` downloads the archive using curl, checks its SHA-256
+digest and extracts it with tar and xz. For an offline build supply the
+archive to `sh tools/sources.sh /path/to/rustc-1.100.1-src.tar.xz` first.
+The build reuses an existing `build/rust` tree with the same version number.
+Start in a fresh directory to verify the archive and rebuild everything.
+
+```sh
+make sources
+make test-source
+make test-macros
+```
+
+The last target requires Python 3.11 or newer. It builds the procedural
+macros used by rustc, then uses the resulting compiler to expand
+`rustc_index_macros::newtype_index!` in a test program.
+
+## Bootstrapping rustc
+
+Use Python 3.11 or newer, a C++ compiler with libstdc++ for Rust's LLVM
+bindings, and a shared LLVM 23 installation with headers and the X86
+backend. Set `LLVM_CONFIG` to the path of its `llvm-config` executable
+if that command is absent from your PATH.
+Use compatible system libraries for the C compiler, C++ compiler and LLVM.
+
+On the test host with GCC 16.2, GNU binutils 2.46 and LLVM 23.1.6, the
+build directory used about 8 GiB including the extracted sources. The
+largest process used about 7 GiB of RAM. Allow additional memory for
+parallel builds. brc writes the 872 MB seed assembly to a temporary file
+before copying it to the output path.
+
+```sh
+make sources
+python3 tools/bootstrap.py graph
+make -j4 bootstrap
+build/stage2/bin/rustc -vV
+build/stage2/bin/rustc -O tests/bootstrap/runtime.rs -o build/hello
+build/hello 世界🙃
+```
+
+Each target includes the steps above it.
+
+| Target | Compiler produced | Built by |
+| --- | --- | --- |
+| `make seed` | `build/seed/bin/rustc` | brc, the system assembler and linker |
+| `make stage1` | `build/stage1/bin/rustc` | the seed |
+| `make bootstrap` | `build/stage2/bin/rustc` | stage 1 |
+
+`tools/bootstrap.py` reads the release's Cargo.toml files and Cargo.lock.
+It supplies the target settings and build-script outputs for this release.
+brc loads crates in dependency order. It first builds four procedural macro
+crates needed by other macros, then all 17 macro crates used by rustc. Each
+group becomes assembly and is linked back into brc. The final invocation
+compiles `compiler/rustc/src/main.rs` with its dependencies to `build/seed.s`.
+The system assembler and linker turn that file and two native archives
+into the seed. The archives contain the release's C++ LLVM bindings and
+BLAKE3 assembly. Subsequent stages bundle each archive in its Rust crate.
+
+The seed has no installed sysroot. For each subsequent stage, `tools/stage.py`
+uses the previous compiler to build 16 standard library crates and the
+280 build units for rustc, including its procedural macros. The driver
+sets `RUSTC_BOOTSTRAP=1` for Rust's own sources, which use unstable features.
+It uses `-Copt-level=1` for both stages so that stage 1 can build stage 2
+quickly.
+
+Make's `-j` controls the build through the seed. The stage driver manages
+its own parallelism and builds up to four independent crates at once.
+It divides the available CPUs among them and caps each rustc frontend and
+backend thread pool at eight threads. This lets a crate such as `core` use several
+CPUs while its dependents wait. Two crates, `bstr` and `rustc_lint`, use a
+single frontend thread because rustc 1.100.1 can otherwise emit their
+nested statics in different orders. For a smaller machine, run
+`python3 -B tools/stage.py 1 -j1` after `make seed`, then repeat with stage 2.
+This builds one crate at a time with one thread per pool. Add `-v` to see
+the rustc invocations.
+
+The Makefile runs `tests/stage.sh` on each new compiler and its own sysroot.
+With `RUSTC_BOOTSTRAP` unset, it checks an optimized program with Unicode
+arguments, a procedural macro library and its client, and the diagnostic
+and exit status for a type error. It also compiles and runs every program
+in `tests/pass` with optimizations, enabling unstable features only for
+examples with an explicit `#![feature(...)]` attribute.
+
+The resulting compiler and its standard library live under `build/stage2`.
+To use it elsewhere on the same host, copy `bin` and `lib` together. The
+compiler locates the sysroot relative to its executable. It still needs the
+system's shared LLVM library and a C linker. The `deps` directory contains
+intermediate crates for building rustc. The bootstrap omits Cargo, libtest,
+rustdoc, other tools and other targets.
+
+## Checking the bootstrap
+
+Run the complete test suite and bootstrap from the same working directory.
+Then use `cmp` and `diff` to compare what the seed compiled with what
+the resulting rustc compiled. This checks the executable, the standard
+library, the procedural macros and the other dependencies of rustc.
+
+```sh
+make -j4 test test-source test-macros bootstrap
+cmp build/stage1/bin/rustc build/stage2/bin/rustc
+diff -qr build/stage1/lib build/stage2/lib
+diff -qr build/stage1/deps build/stage2/deps
+```
+
+The comparisons are silent on success. In a clean build of 1.100.1 with an
+empty home directory and no Rust tools on `PATH`, all 296 files matched
+byte for byte. Paths to source files can appear in diagnostics and crate
+metadata, so builds in different directories can produce different bytes.
+
+## Scope
+
+The intended input is the trusted release source with the chosen features.
+brc assumes valid Rust, including correct borrowing and lifetimes. It checks
+function bodies as they become reachable. Unsupported operations encountered
+there should produce a diagnostic. Unused bodies and inactive configuration
+branches can contain features outside the bootstrap subset.
+
+Only use trusted sources. The bootstrap executes procedural macros compiled
+from the release. brc does not perform borrow checking, enforce visibility
+or check all Rust validity rules. It uses its own Rust layout and calling
+conventions internally. All Rust code in the seed is compiled together.
+
+The seed uses immediate-abort panics and the system allocator. It can
+abort after a fatal diagnostic since rustc uses unwinding to recover from
+errors. The standard libraries built for stages 1 and 2 support unwinding.
+The SHA-1 and SHA-2 crates use their portable implementations. LLVM is the
+backend of the Rust compiler being built. brc translates Rust to assembly
+itself.
+
+## Source guide
+
+* `lex.c`, `item.c`, `resolve.c`, `macro.c` and `proc.c` load items, resolve
+  paths and expand macros.
+* `expr.c`, `pattern.c`, `signature.c` and `check.c` parse and check reachable
+  definitions. `type.c` and `trait.c` instantiate types and select impls.
+* `emit.c` maintains a worklist of concrete functions. `layout.c` lays out
+  values. `ir.c` lowers one function at a time to operations on stack slots.
+* `eval.c` evaluates constants through the same operations. `ownership.c`
+  and `drop.c` handle moves and destruction.
+* `x86.c` assigns stack offsets and writes assembly. It can share a slot
+  between a whole value and its copy when both are written once, neither
+  address is taken and the source is an argument or the preceding result.
+  Only functions that realign the stack need a frame pointer.
+
+Each file in `tests/pass` is compiled, assembled, linked and run. Each file
+in `tests/fail` specifies the expected diagnostic on the first line. The
+test runner checks for exit status 1, the diagnostic and empty stdout.
