@@ -3,14 +3,16 @@
 #include "layout.h"
 
 // Operations for a single monomorphized function. Operands refer to places
-// in its frame, integers, or addresses of named objects. No register IR.
+// in its frame, integers, or addresses of named objects. Only the machine
+// backend assigns SSA names. The constant evaluator uses the original places.
 typedef struct Slot {
     Type *type;
     int offset;
     Symbol *storage;
-    bool drop_flag;
+    bool drop_flag, stack;
     int def;
     struct Slot *alias;
+    struct Access *accesses;
 } Slot;
 
 typedef struct {
@@ -36,6 +38,7 @@ typedef struct {
     int offset;
     Type *type;
     struct Owner *owner;
+    struct SSAValue *ssa;      // for INDIRECT, the name of the pointer
     union { Slot *slot; U128 bits; Symbol *symbol; };
 } Value;
 typedef VEC(Value) Values;
@@ -52,7 +55,7 @@ typedef struct {
     const char *op;
     int label;
     Values args;
-    Expr *expr;
+    union { Expr *expr; struct CallLayout *layout; };
 } Inst;
 
 struct Function {

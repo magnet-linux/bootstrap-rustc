@@ -47,7 +47,7 @@ Use compatible system libraries for the C compiler, C++ compiler and LLVM.
 On the test host with GCC 16.2, GNU binutils 2.46 and LLVM 23.1.6, the
 build directory used about 8 GiB including the extracted sources. The
 largest process used about 7 GiB of RAM. Allow additional memory for
-parallel builds. brc writes the 872 MB seed assembly to a temporary file
+parallel builds. brc writes the 639 MB seed assembly to a temporary file
 before copying it to the output path.
 
 ```sh
@@ -155,13 +155,23 @@ itself.
 * `expr.c`, `pattern.c`, `signature.c` and `check.c` parse and check reachable
   definitions. `type.c` and `trait.c` instantiate types and select impls.
 * `emit.c` maintains a worklist of concrete functions. `layout.c` lays out
-  values. `ir.c` lowers one function at a time to operations on stack slots.
+  values. `ir.c` lowers one function at a time to reads and writes of typed
+  places.
 * `eval.c` evaluates constants through the same operations. `ownership.c`
   and `drop.c` handle moves and destruction.
-* `x86.c` assigns stack offsets and writes assembly. It can share a slot
-  between a whole value and its copy when both are written once, neither
-  address is taken and the source is an argument or the preceding result.
-  Only functions that realign the stack need a frame pointer.
+* `ssa.c` builds basic blocks and gives each definition of a promotable
+  scalar a unique name in static single assignment (SSA) form. A read
+  before the first write in a block takes a parameter from its predecessors.
+  These parameters (phi nodes) and their inputs share a location, so no
+  moves are needed on edges, including loop back edges.
+* `regalloc.c` assigns integer registers by linear scan. A value live across
+  a call needs a callee-saved register or a stack slot. Under pressure the
+  allocator spills the value whose last use is furthest away.
+* `x86.c` computes argument locations, lays out the frame and selects
+  instructions as it writes assembly. For example, a comparison used only
+  by the next branch can jump directly on the processor flags. Address-taken
+  locals, partial writes, floating-point values and large aggregates stay
+  in memory.
 
 Each file in `tests/pass` is compiled, assembled, linked and run. Each file
 in `tests/fail` specifies the expected diagnostic on the first line. The

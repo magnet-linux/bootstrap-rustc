@@ -1,4 +1,4 @@
-#include "ir.h"
+#include "x86.h"
 
 // x86-64 System V. The stack pointer is fixed throughout a function.
 // Outgoing stack arguments precede the local slots. rbp still addresses
@@ -17,12 +17,14 @@ static void ins(const char *format, ...) {
 }
 
 static const char *regs[][4] = {
-    {"%al", "%ax", "%eax", "%rax"}, {"%cl", "%cx", "%ecx", "%rcx"},
+    [AX] = {"%al", "%ax", "%eax", "%rax"}, {"%cl", "%cx", "%ecx", "%rcx"},
     {"%dl", "%dx", "%edx", "%rdx"}, {"%dil", "%di", "%edi", "%rdi"},
     {"%sil", "%si", "%esi", "%rsi"}, {"%r8b", "%r8w", "%r8d", "%r8"},
-    {"%r9b", "%r9w", "%r9d", "%r9"}, {"%r10b", "%r10w", "%r10d", "%r10"}
+    {"%r9b", "%r9w", "%r9d", "%r9"}, {"%r10b", "%r10w", "%r10d", "%r10"},
+    {"%bl", "%bx", "%ebx", "%rbx"}, {"%r12b", "%r12w", "%r12d", "%r12"},
+    {"%r13b", "%r13w", "%r13d", "%r13"}, {"%r14b", "%r14w", "%r14d", "%r14"},
+    {"%r15b", "%r15w", "%r15d", "%r15"}
 };
-enum { AX, CX, DX, DI, SI, R8, R9, R10 };
 static const int params[] = {DI, SI, DX, CX, R8, R9};
 static const char suffix[] = "bwlq";
 
@@ -36,21 +38,48 @@ static int width(int size) {
     }
 }
 
-static const char *mem(Value v) {
-    if (v.kind == DIRECT)
+static int reg_of(Value v) {
+    return v.ssa ? v.ssa->home->reg : 0;
+}
+
+static int direct_reg(Value v) {
+    return v.kind == DIRECT ? reg_of(v) : NOREG;
+}
+
+// A memory destination uses AX as its temporary result register.
+static int result_reg(Value v) {
+    int r = direct_reg(v);
+    return r ? r : AX;
+}
+
+static const char *operand(Value v) {
+    int r = reg_of(v);
+    if (v.kind == DIRECT) {
+        if (r)
+            return regs[r][width(size_of(v.type))];
         return fmt("%d(%%rsp)", v.slot->offset + v.offset);
+    }
     if (v.kind == INDIRECT) {
+        if (r)
+            return fmt("%d(%s)", v.offset, regs[r][3]);
         ins("movq %d(%%rsp), %%r11", v.slot->offset);
         return fmt("%d(%%r11)", v.offset);
     }
     error(frame->at, "expected addressable operand");
 }
 
-static void addr(Value v, const char *reg) {
-    if (v.kind == INDIRECT && !v.offset)
-        ins("movq %d(%%rsp), %s", v.slot->offset, reg);
-    else
-        ins("leaq %s, %s", mem(v), reg);
+static void addr(Value v, int reg) {
+    assert(v.kind != DIRECT || !reg_of(v));
+    const char *dst = regs[reg][3];
+    if (v.kind == INDIRECT && !v.offset) {
+        int r = reg_of(v);
+        if (!r)
+            ins("movq %d(%%rsp), %s", v.slot->offset, dst);
+        else if (r != reg)
+            ins("movq %s, %s", regs[r][3], dst);
+    } else {
+        ins("leaq %s, %s", operand(v), dst);
+    }
 }
 
 static void load(Value v, int reg) {
@@ -76,17 +105,20 @@ static void load(Value v, int reg) {
         }
         ins("movq $%" PRIu64 ", %s", bits, r);
     } else if (size == 8) {
-        ins("movq %s, %s", mem(v), r);
+        if (direct_reg(v) != reg)
+            ins("movq %s, %s", operand(v), r);
     } else if (size == 4 && !sign) {
-        ins("movl %s, %s", mem(v), regs[reg][2]);
+        ins("movl %s, %s", operand(v), regs[reg][2]);
     } else {
-        ins("mov%c%cq %s, %s", sign ? 's' : 'z', suffix[width(size)], mem(v), r);
+        ins("mov%c%cq %s, %s", sign ? 's' : 'z', suffix[width(size)], operand(v), r);
     }
 }
 
 static void store(Value v, int reg) {
+    if (direct_reg(v) == reg)
+        return;
     int w = width(size_of(v.type));
-    ins("mov%c %s, %s", suffix[w], regs[reg][w], mem(v));
+    ins("mov%c %s, %s", suffix[w], regs[reg][w], operand(v));
 }
 
 static bool wide_integer(Type *t) {
@@ -235,14 +267,32 @@ static void move_bytes(const char *dst, const char *src, int n) {
     ins("rep movsb");
 }
 
+// A memory store or arithmetic instruction can encode at most a
+// sign-extended 32-bit immediate.
+static bool fits_immediate(Value v, int size) {
+    return v.kind == IMM && (size < 8 ||
+           (size == 8 && (int64_t)v.bits == (int32_t)v.bits));
+}
+
 static void emit_copy(Value dst, Value src) {
     int n = size_of(dst.type);
     if (!n)
         return;
-    // A store to memory can encode a signed 32-bit immediate at most.
-    if (src.kind == IMM && (n < 8 || (n == 8 && (int64_t)src.bits == (int32_t)src.bits))) {
+    if (direct_reg(dst)) {
+        int r = reg_of(dst);
+        if (src.kind == ADDRESS || src.kind == IMM)
+            load(src, r);
+        else if (direct_reg(src) != r)
+            ins("mov%c %s, %s", suffix[width(n)], operand(src), regs[r][width(n)]);
+        return;
+    }
+    if (direct_reg(src)) {
+        store(dst, reg_of(src));
+        return;
+    }
+    if (fits_immediate(src, n)) {
         uint64_t bits = src.bits & (UINT64_MAX >> (64 - 8*n));
-        ins("mov%c $%" PRIu64 ", %s", suffix[width(n)], bits, mem(dst));
+        ins("mov%c $%" PRIu64 ", %s", suffix[width(n)], bits, operand(dst));
         return;
     }
     if (src.kind == IMM || src.kind == ADDRESS) {
@@ -255,23 +305,23 @@ static void emit_copy(Value dst, Value src) {
         store(dst, AX);
         return;
     }
-    if (n > 32) {
-        addr(dst, "%rdi");
-        addr(src, "%rsi");
+    if (n > SMALL_COPY) {
+        addr(dst, DI);
+        addr(src, SI);
         ins("movl $%d, %%ecx", n);
         ins("rep movsb");
         return;
     }
     for (int off = 0; off < n;) {
+        Value a = src, b = dst;
+        a.offset += off;
+        b.offset += off;
         int size = 8;
         while (size > n-off)
             size /= 2;
         int w = width(size);
-        Value a = src, b = dst;
-        a.offset += off;
-        b.offset += off;
-        ins("mov%c %s, %s", suffix[w], mem(a), regs[AX][w]);
-        ins("mov%c %s, %s", suffix[w], regs[AX][w], mem(b));
+        ins("mov%c %s, %s", suffix[w], operand(a), regs[AX][w]);
+        ins("mov%c %s, %s", suffix[w], regs[AX][w], operand(b));
         off += size;
     }
 }
@@ -318,7 +368,7 @@ static void fp_binary(Inst *i) {
         store(i->dst, AX);
         return;
     }
-    ins("mov%s %%xmm0, %s", s, mem(i->dst));
+    ins("mov%s %%xmm0, %s", s, operand(i->dst));
 }
 
 static void fp_limit(double x) {
@@ -340,7 +390,7 @@ static void fp_cast(Inst *i) {
         if (floating(to)) {
             const char *d = fp_suffix(to);
             ins("cvt%s2%s %%xmm0, %%xmm0", s, d);
-            ins("mov%s %%xmm0, %s", d, mem(i->dst));
+            ins("mov%s %%xmm0, %s", d, operand(i->dst));
             return;
         }
         if (!integer(to))
@@ -395,7 +445,7 @@ static void fp_cast(Inst *i) {
     if (size_of(from) == 16) {
         load_wide(i->a, DI, SI);
         ins("call __float%sti%sf@PLT", signed_int(from) ? "" : "un", to == TY(F64) ? "d" : "s");
-        ins("mov%s %%xmm0, %s", s, mem(i->dst));
+        ins("mov%s %%xmm0, %s", s, operand(i->dst));
         return;
     }
     load(i->a, AX);
@@ -415,7 +465,7 @@ static void fp_cast(Inst *i) {
     }
     ins("cvtsi2%sq %%rax, %%xmm0", s);
     ins("2:");
-    ins("mov%s %%xmm0, %s", s, mem(i->dst));
+    ins("mov%s %%xmm0, %s", s, operand(i->dst));
 }
 
 // All stores and read-modify-write operations have sequentially
@@ -488,22 +538,22 @@ static void inline_asm(Inst *inst) {
             Tok *at = e->args.v[i]->at;
             if ((at->kind == STRING) == pass)
                 continue;
+            const char *name = pass ? at->text : unquote(at, NULL);
             int r = -1;
             if (!pass) {
-                const char *name = unquote(at, NULL);
-                for (int j = 0; j <= R10; j++)
+                for (int j = AX; j <= R10; j++)
                     for (int w = 0; w < 4; w++)
                         if (eq(regs[j][w]+1, name))
                             r = j;
             } else if (is(at, "reg") || is(at, "reg_byte")) {
-                for (int j = R10; j >= 0; j--)
+                for (int j = R10; j >= AX; j--)
                     if (!used[j]) {
                         r = j;
                         break;
                     }
             }
             if (r < 0 || used[r])
-                error(at, "unsupported or conflicting assembly register '%s'", at->text);
+                error(at, "unsupported or conflicting assembly register '%s'", name);
             used[r] = true;
             reg[i] = r;
         }
@@ -561,23 +611,110 @@ static void inline_asm(Inst *inst) {
     }
 }
 
-static void emit_binary(Inst *i) {
-    Type *t = i->a.type;
-    bool sign = signed_int(t);
+static void emit_unary(Inst *i) {
+    if (floating(i->a.type)) {
+        fp_suffix(i->a.type);
+        load(i->a, AX);
+        ins("btcq $%d, %%rax", size_of(i->a.type)*8 - 1);
+        store(i->dst, AX);
+        return;
+    }
+    if (!strncmp(i->op, "ctlz", 4) || !strncmp(i->op, "cttz", 4)) {
+        bit_count(i);
+        return;
+    }
+    if (eq(i->op, "bswap")) {
+        if (wide_integer(i->a.type)) {
+            load_wide(i->a, DX, AX);
+            ins("bswapq %%rax");
+            ins("bswapq %%rdx");
+            store_wide(i->dst);
+        } else {
+            load(i->a, AX);
+            ins("bswapq %%rax");
+            ins("shrq $%d, %%rax", 64-8*size_of(i->a.type));
+            store(i->dst, AX);
+        }
+        return;
+    }
+    if (eq(i->op, "ctpop")) {
+        if (wide_integer(i->a.type)) {
+            load_wide(i->a, DI, SI);
+            ins("call __popcountti2@PLT");
+        } else {
+            load(i->a, DI);
+            int shift = 64-8*size_of(i->a.type);
+            if (shift) {
+                ins("shlq $%d, %%rdi", shift);
+                ins("shrq $%d, %%rdi", shift);
+            }
+            ins("call __popcountdi2@PLT");
+        }
+        store(i->dst, AX);
+        return;
+    }
+    if (wide_integer(i->a.type)) {
+        emit_wide(i);
+        return;
+    }
+    int r = result_reg(i->dst);
+    load(i->a, r);
+    if (eq(i->op, "-")) ins("negq %s", regs[r][3]);
+    else if (i->a.type == TY(BOOL)) ins("xorq $1, %s", regs[r][3]);
+    else ins("notq %s", regs[r][3]);
+    store(i->dst, r);
+}
+
+// Integer instructions can read one memory operand or a sign-extended
+// 32-bit immediate. Wider constants and symbol addresses need a register.
+static const char *right_operand(Value v, int w) {
+    if (v.kind == DIRECT || v.kind == INDIRECT)
+        return operand(v);
+    if (fits_immediate(v, 1 << w))
+        return fmt("$%" PRIu64, (uint64_t)v.bits & (UINT64_MAX >> (64 - (8 << w))));
+    load(v, CX);
+    return regs[CX][w];
+}
+
+static const char *condition_code(Inst *i, bool invert) {
     const char *op = i->op;
-    load(i->a, AX);
-    load(i->b, CX);
-    if (eq(op, "+")) ins("addq %%rcx, %%rax");
-    else if (eq(op, "-")) ins("subq %%rcx, %%rax");
-    else if (eq(op, "*")) ins("imulq %%rcx, %%rax");
-    else if (eq(op, "&")) ins("andq %%rcx, %%rax");
-    else if (eq(op, "|")) ins("orq %%rcx, %%rax");
-    else if (eq(op, "^")) ins("xorq %%rcx, %%rax");
-    else if (eq(op, "<<") || eq(op, ">>")) {
-        if (size_of(t) < 8)
-            ins("andl $%d, %%ecx", 8*size_of(t)-1);
-        ins("%sq %%cl, %%rax", eq(op, "<<") ? "shl" : sign ? "sar" : "shr");
-    } else if (eq(op, "/") || eq(op, "%")) {
+    bool sign = signed_int(i->a.type);
+    if (eq(op, "==")) return invert ? "ne" : "e";
+    if (eq(op, "!=")) return invert ? "e" : "ne";
+    if (eq(op, "<")) return invert ? (sign ? "ge" : "ae") : (sign ? "l" : "b");
+    if (eq(op, "<=")) return invert ? (sign ? "g" : "a") : (sign ? "le" : "be");
+    if (eq(op, ">")) return invert ? (sign ? "le" : "be") : (sign ? "g" : "a");
+    if (eq(op, ">=")) return invert ? (sign ? "l" : "b") : (sign ? "ge" : "ae");
+    return NULL;
+}
+
+static void compare(Value a, Value b) {
+    if (size_of(a.type) != size_of(b.type)) {
+        load(a, AX);
+        load(b, CX);
+        ins("cmpq %%rcx, %%rax");
+        return;
+    }
+    int w = width(size_of(a.type));
+    const char *left;
+    if (direct_reg(a) || ((a.kind == DIRECT || a.kind == INDIRECT) &&
+                          (direct_reg(b) || b.kind == IMM))) {
+        left = operand(a);
+    } else {
+        load(a, AX);
+        left = regs[AX][w];
+    }
+    ins("cmp%c %s, %s", suffix[w], right_operand(b, w), left);
+}
+
+static void emit_binary(Inst *i) {
+    Value a = i->a, b = i->b;
+    int size = size_of(a.type);
+    bool sign = signed_int(a.type);
+    const char *op = i->op;
+    if (eq(op, "/") || eq(op, "%")) {
+        load(a, AX);
+        load(b, CX);
         if (sign) {
             ins("cqto");
             ins("idivq %%rcx");
@@ -585,21 +722,75 @@ static void emit_binary(Inst *i) {
             ins("xorl %%edx, %%edx");
             ins("divq %%rcx");
         }
-        if (eq(op, "%"))
-            ins("movq %%rdx, %%rax");
-    } else {
-        const char *cc;
-        if (eq(op, "==")) cc = "e";
-        else if (eq(op, "!=")) cc = "ne";
-        else if (eq(op, "<")) cc = sign ? "l" : "b";
-        else if (eq(op, "<=")) cc = sign ? "le" : "be";
-        else if (eq(op, ">")) cc = sign ? "g" : "a";
-        else if (eq(op, ">=")) cc = sign ? "ge" : "ae";
-        else error(i->at, "unsupported binary operation '%s'", op);
-        ins("cmpq %%rcx, %%rax");
-        ins("set%s %%al", cc);
+        store(i->dst, eq(op, "%") ? DX : AX);
+        return;
     }
-    store(i->dst, AX);
+    int r = result_reg(i->dst);
+    int w = width(size);
+    if (eq(op, "<<") || eq(op, ">>")) {
+        const char *amount = "%cl";
+        if (b.kind == IMM)
+            amount = fmt("$%u", (unsigned)b.bits & (8*size-1));
+        else {
+            load(b, CX);
+            if (size < 4)
+                ins("andl $%d, %%ecx", 8*size-1);
+        }
+        load(a, r);
+        ins("%s%c %s, %s", *op == '<' ? "shl" : sign ? "sar" : "shr",
+            suffix[w], amount, regs[r][w]);
+        store(i->dst, r);
+        return;
+    }
+
+    const char *mn = eq(op, "+") ? "add" : eq(op, "-") ? "sub" :
+                     eq(op, "*") ? "imul" : eq(op, "&") ? "and" :
+                     eq(op, "|") ? "or" : eq(op, "^") ? "xor" : NULL;
+    if (!mn)
+        error(i->at, "unsupported binary operation '%s'", op);
+
+    // Use a full register for mixed widths and for byte multiplication,
+    // which has no two-operand encoding.
+    if (size != size_of(b.type) || size != size_of(i->dst.type) ||
+        (size == 1 && *op == '*')) {
+        load(a, AX);
+        load(b, CX);
+        ins("%sq %%rcx, %%rax", mn);
+        store(i->dst, AX);
+        return;
+    }
+    // Most x86 arithmetic overwrites its left operand. If the destination
+    // overlaps the right operand or its address, commute or use scratch.
+    if (r == reg_of(b) && r != direct_reg(a)) {
+        if (b.kind == DIRECT && *op != '-') {
+            Value tmp = a;
+            a = b;
+            b = tmp;
+        } else {
+            r = AX;
+        }
+    }
+    // LEA adds without destroying either input. A multiply by an
+    // immediate also has a three-operand encoding.
+    if (direct_reg(a) && direct_reg(a) != r && size >= 4 && *op == '+' &&
+        (direct_reg(b) || fits_immediate(b, size))) {
+        const char *base = regs[direct_reg(a)][3];
+        if (direct_reg(b))
+            ins("lea%c (%s,%s), %s", suffix[w], base, regs[direct_reg(b)][3], regs[r][w]);
+        else
+            ins("lea%c %d(%s), %s", suffix[w], (int32_t)b.bits, base, regs[r][w]);
+        store(i->dst, r);
+        return;
+    }
+    if (*op == '*' && (a.kind == DIRECT || a.kind == INDIRECT) && fits_immediate(b, size)) {
+        ins("imul%c %s, %s, %s", suffix[w], right_operand(b, w), operand(a), regs[r][w]);
+        store(i->dst, r);
+        return;
+    }
+    if (direct_reg(a) != r)
+        load(a, r);
+    ins("%s%c %s, %s", mn, suffix[w], right_operand(b, w), regs[r][w]);
+    store(i->dst, r);
 }
 
 // System V classifies an aggregate one eightbyte at a time. Integer
@@ -611,6 +802,10 @@ typedef struct {
     int used, sse, bytes, align;
     bool sret;
 } Abi;
+typedef struct CallLayout {
+    Abi abi;
+    Arg locs[];
+} CallLayout;
 typedef enum { NO_CLASS, SSE, INTEGER_CLASS } Class;
 
 static bool classify(Class cls[2], Type *t, int off) {
@@ -677,6 +872,30 @@ static Arg arg(Abi *a, Type *type) {
     return (Arg){.words=words, .stack=off};
 }
 
+// Compute the argument locations once, before allocation. Stack copies
+// use DI and SI, so only register-only calls can keep arguments in place.
+static CallLayout *call_layout(Type *result, Values args, int pos) {
+    CallLayout *c = alloc(sizeof(CallLayout) + args.len * sizeof(Arg));
+    c->abi = abi(result);
+    for (int j = 0; j < args.len; j++)
+        c->locs[j] = arg(&c->abi, args.v[j].type);
+    if (!c->abi.bytes) {
+        for (int j = 0; j < args.len; j++) {
+            Value v = args.v[j];
+            if (v.kind != DIRECT || !v.ssa)
+                continue;
+            assert(c->locs[j].words == 1 && c->locs[j].reg[0] < 6);
+            SSAValue *h = v.ssa->home;
+            int r = params[c->locs[j].reg[0]];
+            if (!pos)
+                h->incoming = r;
+            else if (h->end == pos)
+                h->outgoing = r;
+        }
+    }
+    return c;
+}
+
 static const char *abi_reg(int index, bool result) {
     if (index >= 6)
         return fmt("%%xmm%d", index-6);
@@ -685,9 +904,13 @@ static const char *abi_reg(int index, bool result) {
     return regs[params[index]][3];
 }
 
+// Avoid reading uninitialized padding above narrow integers at ABI boundaries.
+static bool narrow_integer(Type *t) {
+    return size_of(t) < 8 && (integer(t) || t == TY(BOOL) || t == TY(CHAR));
+}
+
 static void transfer_result(Value v, bool returning) {
-    // Avoid reading uninitialized padding above a narrow return value.
-    if (size_of(v.type) < 8 && (integer(v.type) || v.type == TY(BOOL) || v.type == TY(CHAR))) {
+    if (direct_reg(v) || narrow_integer(v.type)) {
         if (returning)
             load(v, AX);
         else
@@ -698,33 +921,33 @@ static void transfer_result(Value v, bool returning) {
     Arg loc = arg(&a, v.type);
     for (int j = 0; j < loc.words; j++) {
         const char *reg = abi_reg(loc.reg[j], true);
-        const char *place = mem(part(v, j*8, TY(U64)));
+        const char *place = operand(part(v, j*8, TY(U64)));
         ins("movq %s, %s", returning ? place : reg, returning ? reg : place);
     }
 }
 
 static void emit_call(Inst *call) {
-    Abi a = abi(call->dst.type);
+    Abi a = call->layout->abi;
     Values args = call->args;
-    Arg *locs = ARRAY(Arg, args.len);
+    Arg *locs = call->layout->locs;
     for (int i = 0; i < args.len; i++) {
         Value v = args.v[i];
-        Arg loc = locs[i] = arg(&a, v.type);
+        Arg loc = locs[i];
         if (loc.stack < 0)
             continue;
         if (v.kind == IMM && wide_integer(v.type)) {
             load_wide(v, AX, DX);
             ins("movq %%rax, %d(%%rsp)", loc.stack);
             ins("movq %%rdx, %d(%%rsp)", loc.stack+8);
-        } else if (size_of(v.type) <= 8 && v.kind != DIRECT) {
+        } else if (size_of(v.type) <= 8 && (v.kind != DIRECT || reg_of(v))) {
             load(v, AX);
             ins("movq %%rax, %d(%%rsp)", loc.stack);
         } else {
-            move_bytes(fmt("%d(%%rsp)", loc.stack), mem(v), size_of(v.type));
+            move_bytes(fmt("%d(%%rsp)", loc.stack), operand(v), size_of(v.type));
         }
     }
     if (a.sret)
-        addr(call->dst, "%rdi");
+        addr(call->dst, DI);
     for (int i = 0; i < args.len; i++) {
         Arg loc = locs[i];
         if (loc.stack >= 0 || !loc.words)
@@ -732,8 +955,8 @@ static void emit_call(Inst *call) {
         Value v = args.v[i];
         if (v.kind == IMM && wide_integer(v.type)) {
             load_wide(v, params[loc.reg[0]], params[loc.reg[1]]);
-        } else if (v.kind == DIRECT && loc.reg[0] < 6 && size_of(v.type) < 8 &&
-                   (integer(v.type) || v.type == TY(BOOL) || v.type == TY(CHAR))) {
+        } else if (v.kind == DIRECT && loc.reg[0] < 6 &&
+                   (reg_of(v) || narrow_integer(v.type))) {
             load(v, params[loc.reg[0]]);
         } else if (v.kind == DIRECT) {
             for (int j = 0; j < loc.words; j++)
@@ -751,84 +974,55 @@ static void emit_call(Inst *call) {
         Symbol *sym = call->a.symbol;
         ins("call %s%s", sym->name, sym->external ? "@PLT" : "");
     } else {
-        ins("call *%s", mem(call->a));
+        ins("call *%s", operand(call->a));
     }
     if (!a.sret)
         transfer_result(call->dst, false);
 }
 
-// Use 1 for inputs and k+2 for instruction k. A second write or taking
-// the address rules out sharing (-1). Drop flags are written on entry.
-static void record_write(Value v, int at) {
-    if (v.kind == DIRECT) {
-        Slot *s = v.slot;
-        s->def = s->def || s->drop_flag ? -1 : at;
-    }
-}
-
-static void share_slots(Frame *f) {
-    for (int k = 0; k < f->inputs.len; k++)
-        record_write(f->inputs.v[k], 1);
-    for (int k = 0; k < f->code.len; k++) {
-        Inst *i = &f->code.v[k];
-        record_write(i->dst, k+2);
-        if (i->code == I_ADDR)
-            record_write(i->a, -1);
-        if (i->code == I_ASM)
-            return; // Inline assembly can also write its arguments.
-    }
-
-    // Share a whole slot with an unchanged argument or the preceding
-    // instruction's result. In the latter case no branch can skip the
-    // copy between iterations of a loop.
-    for (int k = 0; k < f->code.len; k++) {
-        Inst *i = &f->code.v[k];
-        if (i->code != I_COPY || i->dst.kind != DIRECT || i->a.kind != DIRECT)
-            continue;
-        Slot *dst = i->dst.slot, *src = i->a.slot;
-        if (dst->def != k+2 || dst->type != src->type || i->dst.offset ||
-            i->a.offset || size_of(i->dst.type) != size_of(dst->type))
-            continue;
-        if (src->def == 1 || src->def == k+1)
-            dst->alias = src->alias ? src->alias : src;
-    }
-}
-
 static int sret_offset, frame_size;
+static unsigned saved;
+static int saved_offset[NREG];
 
-static void prologue(Frame *f) {
+static void prologue(Frame *f, SSAValue **starts) {
     int size = 0, align = 16;
+    bool leaf = true;
     for (int i = 0; i < f->code.len; i++) {
         Inst *call = &f->code.v[i];
+        if (clobbers(call))
+            leaf = false;
         if (call->code != I_CALL)
             continue;
-        Abi a = abi(call->dst.type);
-        for (int j = 0; j < call->args.len; j++)
-            arg(&a, call->args.v[j].type);
+        call->layout = call_layout(call->dst.type, call->args, 2*i+1);
+        Abi a = call->layout->abi;
         if (a.align > align)
             align = a.align;
         if (a.bytes > size)
             size = a.bytes;
     }
-    Abi a = abi(f->result.type);
+    CallLayout *inputs = call_layout(f->result.type, f->inputs, 0);
+    Abi a = inputs->abi;
+    Arg *locs = inputs->locs;
     if (a.sret) {
         sret_offset = size;
         size = stack_offset(size, 8);
     }
+    saved = allocate_regs(f, starts);
+    for (int r = BX; r < NREG; r++) {
+        if (saved & (1u << r)) {
+            saved_offset[r] = size;
+            size = stack_offset(size, 8);
+        }
+    }
     for (int i = 0; i < f->slots.len; i++) {
         Slot *slot = f->slots.v[i];
-        if (slot->alias)
+        if (!slot->stack || slot->alias)
             continue;
         int n = align_of(slot->type);
         if (n > align)
             align = n;
         slot->offset = align_up(size, n);
         size = stack_offset(slot->offset, align_up(size_of(slot->type), 8));
-    }
-    for (int i = 0; i < f->slots.len; i++) {
-        Slot *slot = f->slots.v[i];
-        if (slot->alias)
-            slot->offset = slot->alias->offset;
     }
     // The return address already occupies eight bytes. Only dynamic
     // realignment needs a frame pointer to recover the incoming stack.
@@ -837,6 +1031,8 @@ static void prologue(Frame *f) {
         ins("movq %%rsp, %%rbp");
         ins("andq $-%d, %%rsp", align);
         ins("subq $%d, %%rsp", align_up(size, align));
+        frame_size = -1;
+    } else if (!size && leaf) {
         frame_size = 0;
     } else {
         frame_size = align_up(stack_offset(size, 8), 16)-8;
@@ -844,25 +1040,36 @@ static void prologue(Frame *f) {
     }
     if (a.sret)
         ins("movq %%rdi, %d(%%rsp)", sret_offset);
+    for (int r = BX; r < NREG; r++)
+        if (saved & (1u << r))
+            ins("movq %s, %d(%%rsp)", regs[r][3], saved_offset[r]);
     for (int i = 0; i < f->slots.len; i++)
         if (f->slots.v[i]->drop_flag)
             ins("movb $0, %d(%%rsp)", f->slots.v[i]->offset);
-    Arg *locs = ARRAY(Arg, f->inputs.len);
     for (int i = 0; i < f->inputs.len; i++) {
         Value v = f->inputs.v[i];
-        Arg loc = locs[i] = arg(&a, v.type);
-        if (loc.stack < 0)
+        Arg loc = locs[i];
+        if (loc.stack >= 0)
+            continue;
+        if (reg_of(v)) {
+            if (reg_of(v) != params[loc.reg[0]])
+                ins("movq %s, %s", abi_reg(loc.reg[0], false), regs[reg_of(v)][3]);
+        } else {
             for (int j = 0; j < loc.words; j++)
                 ins("movq %s, %d(%%rsp)", abi_reg(loc.reg[j], false), v.slot->offset + j*8);
+        }
     }
     for (int i = 0; i < f->inputs.len; i++) {
         Arg loc = locs[i];
         Value v = f->inputs.v[i];
         if (loc.stack >= 0) {
-            int base = frame_size ? frame_size+8 : 16;
+            int base = frame_size >= 0 ? frame_size+8 : 16;
             const char *src = fmt("%d(%s)", stack_offset(base, loc.stack),
-                                  frame_size ? "%rsp" : "%rbp");
-            move_bytes(mem(v), src, size_of(v.type));
+                                  frame_size >= 0 ? "%rsp" : "%rbp");
+            if (reg_of(v))
+                ins("movq %s, %s", src, regs[reg_of(v)][3]);
+            else
+                move_bytes(operand(v), src, size_of(v.type));
         }
     }
 }
@@ -871,15 +1078,23 @@ static void epilogue(Value v) {
     int n = size_of(v.type);
     if (abi(v.type).sret) {
         ins("movq %d(%%rsp), %%rax", sret_offset);
-        move_bytes("(%rax)", mem(v), n);
+        move_bytes("(%rax)", operand(v), n);
     } else {
         transfer_result(v, true);
     }
-    if (frame_size)
+    for (int r = BX; r < NREG; r++)
+        if (saved & (1u << r))
+            ins("movq %d(%%rsp), %s", saved_offset[r], regs[r][3]);
+    if (frame_size > 0)
         ins("addq $%d, %%rsp", frame_size);
-    else
+    else if (frame_size < 0)
         ins("leave");
     ins("ret");
+}
+
+static bool sole_use(Inst *i, Inst *next) {
+    return i->dst.kind == DIRECT && i->dst.ssa && i->dst.ssa->uses == 1 &&
+           next->a.kind == DIRECT && next->a.ssa == i->dst.ssa;
 }
 
 void assembly(Frame *f, FILE *stream) {
@@ -890,20 +1105,37 @@ void assembly(Frame *f, FILE *stream) {
     if (*name != '.')
         fprintf(out, ".globl %s\n", name);
     fprintf(out, "\n# %s\n.type %s,@function\n%s:\n", f->fn->instance->def->name, name, name);
-    share_slots(f);
-    prologue(f);
+    SSAValue **starts = build_ssa(f);
+    prologue(f, starts);
     for (int n = 0; n < f->code.len; n++) {
         Inst *i = &f->code.v[n];
         f->at = i->at;
+        // A temporary copied straight to another scalar can be computed
+        // in its final register. No other value is defined between them.
+        if (n+1 < f->code.len && i[1].code == I_COPY && sole_use(i, i+1) &&
+            i[1].dst.kind == DIRECT && i[1].dst.ssa && !i[1].dst.ssa->elided &&
+            i->dst.type == i[1].dst.type) {
+            i->dst = i[1].dst;
+            n++;
+        }
+        // A result returned immediately can use the ABI return register.
+        // No other instruction can use AX as scratch before the return.
+        Inst *next = n+1 < f->code.len ? &f->code.v[n+1] : NULL;
+        if (next && next->code == I_RETURN && sole_use(i, next)) {
+            assert(i->dst.ssa->home == i->dst.ssa);
+            i->dst.ssa->reg = AX;
+        }
         switch (i->code) {
         case I_COPY:
-            if (i->dst.kind != DIRECT || !i->dst.slot->alias)
+            if (!i->dst.ssa || !i->dst.ssa->elided)
                 emit_copy(i->dst, i->a);
             break;
-        case I_ADDR:
-            addr(i->a, "%rax");
-            store(i->dst, AX);
+        case I_ADDR: {
+            int r = result_reg(i->dst);
+            addr(i->a, r);
+            store(i->dst, r);
             break;
+        }
         case I_CAST:
             if (floating(i->a.type) || floating(i->dst.type))
                 fp_cast(i);
@@ -911,70 +1143,38 @@ void assembly(Frame *f, FILE *stream) {
                 load_wide(i->a, AX, DX);
                 store_wide(i->dst);
             } else {
-                load(wide_integer(i->a.type) ? half(i->a, 0) : i->a, AX);
-                store(i->dst, AX);
+                int r = result_reg(i->dst);
+                load(wide_integer(i->a.type) ? half(i->a, 0) : i->a, r);
+                store(i->dst, r);
             }
             break;
-        case I_UNARY:
+        case I_UNARY: emit_unary(i); break;
+        case I_BINARY: {
             if (floating(i->a.type)) {
-                fp_suffix(i->a.type);
-                load(i->a, AX);
-                ins("btcq $%d, %%rax", size_of(i->a.type)*8 - 1);
-                store(i->dst, AX);
-                break;
-            }
-            if (!strncmp(i->op, "ctlz", 4) || !strncmp(i->op, "cttz", 4)) {
-                bit_count(i);
-                break;
-            }
-            if (eq(i->op, "bswap")) {
-                if (wide_integer(i->a.type)) {
-                    load_wide(i->a, DX, AX);
-                    ins("bswapq %%rax");
-                    ins("bswapq %%rdx");
-                    store_wide(i->dst);
-                } else {
-                    load(i->a, AX);
-                    ins("bswapq %%rax");
-                    ins("shrq $%d, %%rax", 64-8*size_of(i->a.type));
-                    store(i->dst, AX);
-                }
-                break;
-            }
-            if (eq(i->op, "ctpop")) {
-                if (wide_integer(i->a.type)) {
-                    load_wide(i->a, DI, SI);
-                    ins("call __popcountti2@PLT");
-                } else {
-                    load(i->a, DI);
-                    int shift = 64-8*size_of(i->a.type);
-                    if (shift) {
-                        ins("shlq $%d, %%rdi", shift);
-                        ins("shrq $%d, %%rdi", shift);
-                    }
-                    ins("call __popcountdi2@PLT");
-                }
-                store(i->dst, AX);
+                fp_binary(i);
                 break;
             }
             if (wide_integer(i->a.type)) {
                 emit_wide(i);
                 break;
             }
-            load(i->a, AX);
-            if (eq(i->op, "-")) ins("negq %%rax");
-            else if (i->a.type == TY(BOOL)) ins("xorq $1, %%rax");
-            else ins("notq %%rax");
-            store(i->dst, AX);
-            break;
-        case I_BINARY:
-            if (floating(i->a.type))
-                fp_binary(i);
-            else if (wide_integer(i->a.type))
-                emit_wide(i);
-            else
+            // A single-use comparison feeding a branch needs only flags.
+            bool branch = next && (next->code == I_JZ || next->code == I_JNZ) &&
+                          sole_use(i, next);
+            const char *cc = condition_code(i, branch && next->code == I_JZ);
+            if (!cc) {
                 emit_binary(i);
+                break;
+            }
+            compare(i->a, i->b);
+            if (branch) {
+                ins("j%s .L%u_%d", cc, id, next->label);
+                n++;
+            } else {
+                ins("set%s %s", cc, operand(i->dst));
+            }
             break;
+        }
         case I_LABEL:
             fprintf(out, ".L%u_%d:\n", id, i->label);
             break;
@@ -983,7 +1183,7 @@ void assembly(Frame *f, FILE *stream) {
             break;
         case I_JZ: case I_JNZ:
             if (i->a.kind == DIRECT || i->a.kind == INDIRECT)
-                ins("cmp%c $0, %s", suffix[width(size_of(i->a.type))], mem(i->a));
+                ins("cmp%c $0, %s", suffix[width(size_of(i->a.type))], operand(i->a));
             else {
                 load(i->a, AX);
                 ins("testq %%rax, %%rax");
@@ -994,18 +1194,18 @@ void assembly(Frame *f, FILE *stream) {
         case I_ASM: inline_asm(i); break;
         case I_X86: ins("%s", i->op); break;
         case I_XMM:
-            ins("movdqu %s, %%xmm0", mem(i->a));
+            ins("movdqu %s, %%xmm0", operand(i->a));
             if (!i->b.kind) {
                 ins("pmovmskb %%xmm0, %%eax");
                 store(i->dst, AX);
                 break;
             }
-            ins("movdqu %s, %%xmm1", mem(i->b));
+            ins("movdqu %s, %%xmm1", operand(i->b));
             if (!i->count.kind)
                 ins("%s %%xmm1, %%xmm0", i->op);
             else
                 ins("pclmulqdq $%u, %%xmm1, %%xmm0", (unsigned)i->count.bits & 255);
-            ins("movdqu %%xmm0, %s", mem(i->dst));
+            ins("movdqu %%xmm0, %s", operand(i->dst));
             break;
         case I_XGETBV:
             load(i->a, CX);
@@ -1024,7 +1224,7 @@ void assembly(Frame *f, FILE *stream) {
                 store(i->dst, AX);
             break;
         case I_CALL: emit_call(i); break;
-        case I_RETURN: epilogue(f->result); break;
+        case I_RETURN: epilogue(i->a); break;
         case I_ABORT: ins("ud2"); break;
         }
     }

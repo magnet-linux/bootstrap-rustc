@@ -69,7 +69,7 @@ def run(opts):
     for path in (syslib, deps, dest / "bin"):
         path.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ, **compiler_env(), RUSTC_BOOTSTRAP="1")
-    # The seed keeps expression temporaries in stack slots.
+    # The seed still keeps aggregates and address-taken locals on the stack.
     env.setdefault("RUST_MIN_STACK", str(64 * 1024 * 1024))
     # Share CPUs among crates, keeping both rustc thread pools small.
     # Large crates such as core can run in parallel even on their own.
