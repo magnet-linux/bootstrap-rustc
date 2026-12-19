@@ -92,13 +92,14 @@ def run(opts):
     threads = 1 if opts.jobs == 1 else min(8, max(1, cpus // opts.jobs))
     outputs = {}
     base = [rustc, "--sysroot", dest, "--target", TARGET, "--cap-lints=allow",
-            "-Copt-level=1", "-Clinker-features=-lld",
-            "-Cembed-bitcode=no", "-Zforce-unstable-if-unmarked",
+            "-Copt-level=1", "-Cembed-bitcode=no", "-Zforce-unstable-if-unmarked",
             "-Zunstable-options", f"--jobs-backend={threads}"]
     if TARGET_ENV == "musl":
         # The compiler uses shared LLVM and loads procedural macros with dlopen.
         base.append("-Ctarget-feature=-crt-static")
         install_musl_crt(syslib)
+    else:
+        base.append("-Clinker-features=-lld")
     if "CC" in env:
         base.append("-Clinker=" + env["CC"])
     subprocess.run([rustc, "-vV"], check=True, env=env)

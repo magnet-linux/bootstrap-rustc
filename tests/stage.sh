@@ -8,7 +8,11 @@ libc=$(sh tools/target.sh)
 "$stage/bin/rustc" -vV | grep -Fx "host: x86_64-unknown-linux-$libc"
 
 compile() {
-    "$stage/bin/rustc" --edition=2024 -Clinker="${CC:-cc}" -Clinker-features=-lld "$@"
+    # Only the GNU target defaults to lld and accepts this option on stable.
+    if test "$libc" = gnu; then
+        set -- -Clinker-features=-lld "$@"
+    fi
+    "$stage/bin/rustc" --edition=2024 -Clinker="${CC:-cc}" "$@"
 }
 
 compile -O tests/bootstrap/runtime.rs -o "$stage/smoke"
