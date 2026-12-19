@@ -4,13 +4,28 @@ set -eu
 unset RUSTC_BOOTSTRAP
 stage=$1
 mkdir -p "$stage/check"
+libc=$(sh tools/target.sh)
+"$stage/bin/rustc" -vV | grep -Fx "host: x86_64-unknown-linux-$libc"
 
 compile() {
-    "$stage/bin/rustc" --edition=2024 -Clinker-features=-lld "$@"
+    "$stage/bin/rustc" --edition=2024 -Clinker="${CC:-cc}" -Clinker-features=-lld "$@"
 }
 
 compile -O tests/bootstrap/runtime.rs -o "$stage/smoke"
 test "$("$stage/smoke" 世界🙃)" = '世界🙃 42'
+
+if test "$libc" = musl; then
+    readelf -lW -dW "$stage/smoke" > "$stage/check/static.elf"
+    if grep -Eq 'INTERP|NEEDED' "$stage/check/static.elf"; then
+        echo "expected a static musl executable" >&2
+        exit 1
+    fi
+    compile -O -Ctarget-feature=+crt-static tests/bootstrap/unwind.rs -o "$stage/check/unwind"
+    "$stage/check/unwind"
+    compile -O -Ctarget-feature=-crt-static tests/bootstrap/thread.rs -o "$stage/check/dynamic"
+    readelf -lW "$stage/check/dynamic" | grep -Fq 'ld-musl-x86_64.so.1'
+    "$stage/check/dynamic"
+fi
 
 # Load a native procedural macro and exercise all three entry points.
 macros=$stage/check/libtest_macros.so

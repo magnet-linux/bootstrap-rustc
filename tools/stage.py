@@ -6,10 +6,11 @@ from graphlib import TopologicalSorter
 import os
 from pathlib import Path
 import shlex
+import shutil
 import subprocess
 import sys
 
-from bootstrap import ROOT, TARGET, Graph, compiler_env, crate_settings, llvm, order, unit_name
+from bootstrap import ROOT, TARGET, TARGET_ENV, Graph, compiler_env, crate_settings, llvm, order, unit_name
 
 
 def settings(pkg, env):
@@ -39,6 +40,20 @@ def settings(pkg, env):
 def link_args():
     flags = llvm("--link-shared", "--ldflags", "--libs", "--system-libs")
     return ["-Clink-arg=" + s for s in [*flags, "-lstdc++", "-lm"]]
+
+
+def install_musl_crt(syslib):
+    # rustc links musl executables statically by default. Its self-contained
+    # linker looks for the startup objects, libc and unwinder in the sysroot.
+    dest = syslib / "self-contained"
+    dest.mkdir(exist_ok=True)
+    cc = os.environ.get("CC", "cc")
+    for name in ("crt1.o", "Scrt1.o", "rcrt1.o", "crti.o", "crtn.o", "crtbegin.o",
+                 "crtbeginS.o", "crtend.o", "crtendS.o", "libc.a", "libunwind.a"):
+        path = subprocess.check_output([cc, "-print-file-name=" + name], text=True).strip()
+        if path == name or not Path(path).is_file():
+            raise SystemExit(f"{cc} could not locate {name} for {TARGET}")
+        shutil.copyfile(path, dest / name)
 
 
 def build_graph(root, build, jobs):
@@ -80,6 +95,12 @@ def run(opts):
             "-Copt-level=1", "-Clinker-features=-lld",
             "-Cembed-bitcode=no", "-Zforce-unstable-if-unmarked",
             "-Zunstable-options", f"--jobs-backend={threads}"]
+    if TARGET_ENV == "musl":
+        # The compiler uses shared LLVM and loads procedural macros with dlopen.
+        base.append("-Ctarget-feature=-crt-static")
+        install_musl_crt(syslib)
+    if "CC" in env:
+        base.append("-Clinker=" + env["CC"])
     subprocess.run([rustc, "-vV"], check=True, env=env)
 
     def build(pkg, directory):

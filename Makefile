@@ -14,6 +14,13 @@ all: build/brc
 build/brc: $(objects)
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $^ $(LDLIBS)
 
+target_env := $(shell CC="$(CC)" sh tools/target.sh)
+ifeq ($(target_env),)
+$(error cannot determine native libc)
+endif
+build/cfg.o: tools/target.sh
+build/cfg.o: private override CPPFLAGS += -DBRC_TARGET_ENV='"$(target_env)"'
+
 build/%.o: src/%.c $(wildcard src/*.h)
 	@mkdir -p build
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) -c -o $@ $<
@@ -91,8 +98,8 @@ test-macros: build/brc-full
 native_libs = build/native/libllvm-wrapper.a build/native/libblake3.a
 native: $(native_libs)
 
-$(native_libs) &: tools/bootstrap.py | sources
-	python3 tools/bootstrap.py native
+build/native/lib%.a: tools/bootstrap.py | sources
+	python3 tools/bootstrap.py native $*
 
 build/seed.s: build/brc-full $(macros)
 	BRC=build/brc-full python3 tools/bootstrap.py seed -o $@

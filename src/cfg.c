@@ -7,7 +7,7 @@ void set_cfg(Crate *c, const char *spec) {
 static bool target(const char *key) {
     static const char *const values[] = {
         "unix", "target_thread_local", "target_arch=x86_64", "target_os=linux", "target_family=unix",
-        "target_env=gnu", "target_vendor=unknown", "target_endian=little",
+        "target_env=" BRC_TARGET_ENV, "target_vendor=unknown", "target_endian=little",
         "target_pointer_width=64", "target_feature=fxsr", "target_feature=sse",
         "target_feature=sse2", "panic=immediate-abort", "target_has_atomic",
         "target_has_atomic_load_store", "target_has_reliable_f16",

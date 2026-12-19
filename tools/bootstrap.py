@@ -11,9 +11,10 @@ import re
 import tomllib
 
 ROOT = Path(os.environ.get("RUST_SRC", "build/rust")).resolve()
-TARGET = "x86_64-unknown-linux-gnu"
+TARGET_ENV = subprocess.check_output(["sh", "tools/target.sh"], text=True).strip()
+TARGET = "x86_64-unknown-linux-" + TARGET_ENV
 SIMD = ("sse2", "sse41", "avx2", "avx512")
-CFG = {"unix", "target_os=linux", "target_env=gnu", "target_arch=x86_64",
+CFG = {"unix", "target_os=linux", "target_env=" + TARGET_ENV, "target_arch=x86_64",
        "target_family=unix", "target_pointer_width=64", "target_endian=little",
        "target_vendor=unknown", "target_feature=sse", "target_feature=sse2",
        "target_feature=fxsr", "target_thread_local",
@@ -203,28 +204,30 @@ def components():
     return sorted(set(supported).intersection(llvm("--components")))
 
 
-def native():
-    """Build the C++ LLVM bindings and BLAKE3's assembly implementations."""
+def native(name):
+    """Build one native archive used by the seed and later stages."""
     dest = Path("build/native")
     dest.mkdir(parents=True, exist_ok=True)
-    flags = [f"-DLLVM_COMPONENT_{c.upper()}" for c in components()]
-    flags.extend(llvm("--cxxflags"))
-    cxx = os.environ.get("CXX", "c++")
-    wrapper = ROOT / "compiler/rustc_llvm/llvm-wrapper"
-    jobs = [[cxx, *flags, "-DNDEBUG", "-O2", "-fPIC", "-c", f,
-             "-o", dest / (f.stem + ".o")] for f in sorted(wrapper.glob("*.cpp"))]
-    objects = {"llvm-wrapper": [job[-1] for job in jobs], "blake3": []}
-    for arch in SIMD:
-        source = ROOT / f"vendor/blake3-1.8.2/c/blake3_{arch}_x86-64_unix.S"
-        obj = dest / f"blake3_{arch}.o"
-        objects["blake3"].append(obj)
-        jobs.append([os.environ.get("CC", "cc"), "-c", source, "-o", obj])
+    if name == "llvm-wrapper":
+        flags = [f"-DLLVM_COMPONENT_{c.upper()}" for c in components()]
+        flags.extend(llvm("--cxxflags"))
+        cxx = os.environ.get("CXX", "c++")
+        wrapper = ROOT / "compiler/rustc_llvm/llvm-wrapper"
+        jobs = [[cxx, *flags, "-DNDEBUG", "-O2", "-fPIC", "-c", f,
+                 "-o", dest / (f.stem + ".o")] for f in sorted(wrapper.glob("*.cpp"))]
+    elif name == "blake3":
+        jobs = []
+        for arch in SIMD:
+            source = ROOT / f"vendor/blake3-1.8.2/c/blake3_{arch}_x86-64_unix.S"
+            jobs.append([os.environ.get("CC", "cc"), "-c", source, "-o", dest / f"blake3_{arch}.o"])
+    else:
+        raise SystemExit(f"unknown native archive: {name}")
     with ThreadPoolExecutor(max_workers=4) as pool:
         list(pool.map(subprocess.check_call, jobs))
-    for name, members in objects.items():
-        archive = dest / f"lib{name}.a"
-        archive.unlink(missing_ok=True)
-        subprocess.run([os.environ.get("AR", "ar"), "rcs", archive, *members], check=True)
+    archive = dest / f"lib{name}.a"
+    archive.unlink(missing_ok=True)
+    members = [job[-1] for job in jobs]
+    subprocess.run([os.environ.get("AR", "ar"), "rcs", archive, *members], check=True)
 
 
 def compiler_env():
@@ -328,7 +331,8 @@ def main():
     parser.add_argument("-v", action="store_true")
     args = parser.parse_args()
     if args.action == "native":
-        native()
+        for name in args.packages or ("llvm-wrapper", "blake3"):
+            native(name)
         return
     root = Graph().resolve()
     pkgs = list(order([root]))

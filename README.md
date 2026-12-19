@@ -1,33 +1,35 @@
 # bootstrap-rustc
 
 `brc` is a small Rust compiler written in C11. It implements the subset of
-Rust needed to bootstrap rustc 1.100.1 on x86-64 GNU/Linux. It reads a whole
-program with its dependencies and emits GNU assembler text directly. The
-bootstrap starts without an installed rustc or Cargo.
+Rust needed to bootstrap rustc 1.100.1 on x86-64 Linux with glibc or musl.
+It reads a whole program with its dependencies and emits GNU assembler text
+directly. The bootstrap starts without an installed rustc or Cargo.
 
 ## Source releases
 
 Each [release](https://github.com/magnet-linux/bootstrap-rustc/releases)
 includes a source tarball and its SHA-256 checksum. For a package recipe,
 pin the uploaded tarball by URL and digest. It extracts to a single
-versioned directory. For example, with the two files for 0.1.0 in the
+versioned directory. For example, with the two files for 0.2.0 in the
 current directory, run
 
 ```sh
-sha256sum -c bootstrap-rustc-0.1.0.tar.gz.sha256
-tar -xzf bootstrap-rustc-0.1.0.tar.gz
-cd bootstrap-rustc-0.1.0
+sha256sum -c bootstrap-rustc-0.2.0.tar.gz.sha256
+tar -xzf bootstrap-rustc-0.2.0.tar.gz
+cd bootstrap-rustc-0.2.0
 ```
 
-The Rust source distribution is a separate input. The supported host and
-target are both `x86_64-unknown-linux-gnu` (glibc). The bootstrap does not
-yet support musl.
+The Rust source distribution is a separate input. The bootstrap is native.
+The host and target are both `x86_64-unknown-linux-gnu` (glibc) or both
+`x86_64-unknown-linux-musl`. Use a fresh build directory for each toolchain.
 
 ## Build and test
 
 Use a C11 compiler with 128-bit integers, GNU binutils (including `as`,
-`ld` and `ar`), GNU make 4.3 or newer, a POSIX shell, grep, sed and the
-usual coreutils, including `timeout`.
+`ld`, `ar` and `readelf`), GNU make 4.2.1 or newer, a POSIX shell, grep,
+sed and the usual coreutils, including `timeout`. The build uses
+`cc -dumpmachine` to select the native libc. Set `CC` and `CXX` to select
+different compiler executables.
 
 ```sh
 make -j4
@@ -59,8 +61,10 @@ macros used by rustc, then uses the resulting compiler to expand
 Use Python 3.11 or newer, a C++ compiler with libstdc++ for Rust's LLVM
 bindings, and a shared LLVM 23 installation with headers and the X86
 backend. Set `LLVM_CONFIG` to the path of its `llvm-config` executable
-if that command is absent from your PATH.
-Use compatible system libraries for the C compiler, C++ compiler and LLVM.
+if that command is absent from your PATH. The C compiler, C++ compiler
+and LLVM must use the same libc. For an LLVM installation outside the
+system library search path, add its `lib` directory to `LD_LIBRARY_PATH`.
+On musl, see the [additional prerequisites](#building-on-musl) below.
 
 On the test host with GCC 16.2, GNU binutils 2.46 and LLVM 23.1.6, the
 build directory used about 8 GiB including the extracted sources. The
@@ -127,6 +131,36 @@ system's shared LLVM library and a C linker. The `deps` directory contains
 intermediate crates for building rustc. The bootstrap omits Cargo, libtest,
 rustdoc, other tools and other targets.
 
+## Building on musl
+
+Use native musl C and C++ drivers that link dynamically by default and
+also support static linking. In magpkg's Rust build environment these are
+`/usr/libexec/rust/cc` and `/usr/libexec/rust/c++`.
+The compiler itself links dynamically so it can use shared LLVM and load
+procedural macros. The programs it builds default to static linking.
+Pass `-Ctarget-feature=-crt-static` to the resulting rustc to build a
+dynamically linked program.
+
+Install musl's startup objects and `libc.a`, the compiler's startup objects
+and LLVM's static `libunwind.a`. The driver locates these inputs with
+`cc -print-file-name` and copies them into each stage's
+`lib/rustlib/x86_64-unknown-linux-musl/lib/self-contained` directory.
+For example, `cc -print-file-name=libunwind.a` should print a path to the
+archive. If you need to build it, use the LLVM sources in the Rust release
+after `make sources` and before `make bootstrap`.
+
+```sh
+cmake -S build/rust/src/llvm-project/runtimes -B build/unwind \
+    -DCMAKE_BUILD_TYPE=Release -DLLVM_ENABLE_RUNTIMES=libunwind \
+    -DLLVM_DEFAULT_TARGET_TRIPLE=x86_64-unknown-linux-musl \
+    -DLIBUNWIND_ENABLE_SHARED=OFF -DLIBUNWIND_INCLUDE_TESTS=OFF
+cmake --build build/unwind --target unwind_static -j4
+export LIBRARY_PATH="$PWD/build/unwind/lib${LIBRARY_PATH:+:$LIBRARY_PATH}"
+```
+
+The musl stage tests check the executable's ELF headers, catch a panic
+in a statically linked program and run a dynamically linked threaded program.
+
 ## Checking the bootstrap
 
 Run the complete test suite and bootstrap from the same working directory.
@@ -141,10 +175,11 @@ diff -qr build/stage1/lib build/stage2/lib
 diff -qr build/stage1/deps build/stage2/deps
 ```
 
-The comparisons are silent on success. In a clean build of 1.100.1 with an
-empty home directory and no Rust tools on `PATH`, all 296 files matched
-byte for byte. Paths to source files can appear in diagnostics and crate
-metadata, so builds in different directories can produce different bytes.
+The comparisons are silent on success. For 1.100.1 they cover 296 files
+produced by each stage. On musl they also check the 11 native files copied
+into the self-contained sysroot. Paths to source files can appear in
+diagnostics and crate metadata, so builds in different directories can
+produce different bytes.
 
 ## Scope
 
