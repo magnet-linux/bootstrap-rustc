@@ -29,7 +29,7 @@ sources:
 	sh tools/sources.sh
 
 # Each test has a single Rust source and uses just the crates it needs.
-core_tests = drop operand-drop array-move borrow-branches borrow-index core iterator residual comparison function-bound callback caller condition diverge
+core_tests = drop operand-drop array-move borrow-branches borrow-index core iterator residual comparison function-bound callback caller condition diverge ssa-pattern
 std_tests = boxed arc-align borrow-deref format-borrow pin thread generator shuffle partition borrow-key collect static-cow static-unit \
     field-copy field-capture capture-ref
 lexer_tests = lexer tokenize

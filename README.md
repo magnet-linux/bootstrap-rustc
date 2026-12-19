@@ -47,8 +47,8 @@ Use compatible system libraries for the C compiler, C++ compiler and LLVM.
 On the test host with GCC 16.2, GNU binutils 2.46 and LLVM 23.1.6, the
 build directory used about 8 GiB including the extracted sources. The
 largest process used about 7 GiB of RAM. Allow additional memory for
-parallel builds. brc writes the 639 MB seed assembly to a temporary file
-before copying it to the output path.
+parallel builds. brc writes about 600 MB of seed assembly to a temporary
+file before copying it to the output path.
 
 ```sh
 make sources
@@ -163,7 +163,10 @@ itself.
   scalar a unique name in static single assignment (SSA) form. A read
   before the first write in a block takes a parameter from its predecessors.
   These parameters (phi nodes) and their inputs share a location, so no
-  moves are needed on edges, including loop back edges.
+  moves are needed on edges, including loop back edges. Pattern types and
+  wrappers with one scalar and zero-sized fields can use that scalar's
+  register representation. Before building SSA, the compiler also removes
+  whole-slot copies used only by the next call or return.
 * `regalloc.c` assigns integer registers by linear scan. A value live across
   a call needs a callee-saved register or a stack slot. Under pressure the
   allocator spills the value whose last use is furthest away.

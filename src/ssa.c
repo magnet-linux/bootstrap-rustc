@@ -6,16 +6,26 @@ static bool promotable(Type *t) {
     int size = size_of(t);
     if (size != 1 && size != 2 && size != 4 && size != 8)
         return false;
+    // Pattern types restrict the valid values of their base type.
+    if (t->kind == T_PATTERN)
+        return promotable(t->base);
     // A newtype or an enum represented entirely by its tag can use
     // the same register as the integer or pointer it contains.
     if (t->kind == T_ADT || t->kind == T_TUPLE || t->kind == T_CLOSURE) {
         Layout *l = layout(t);
         if (l->tag_size == size)
             return true;
-        if (l->fields.len != 1)
-            return false;
-        Type *field = l->fields.fields[0].type;
-        return size == size_of(field) && promotable(field);
+        // Zero-sized fields contribute no bits to the representation.
+        Type *field = NULL;
+        for (int i = 0; i < l->fields.len; i++) {
+            Type *member = l->fields.fields[i].type;
+            if (!size_of(member))
+                continue;
+            if (field)
+                return false;
+            field = member;
+        }
+        return field && size == size_of(field) && promotable(field);
     }
     return integer(t) || t == TY(CHAR) || t == TY(BOOL) || t->kind == T_FN ||
            t->kind == T_REF || t->kind == T_PTR;
@@ -30,21 +40,38 @@ static void record_write(Value v, int at) {
     }
 }
 
+// Remember the position only for a single argument or return use.
+// An indirect destination is a read of its pointer, too.
+static void record_read(Value v, int at) {
+    if (v.kind == DIRECT || v.kind == INDIRECT)
+        v.slot->use = v.slot->use ? -1 : at;
+}
+
 static void share_slots(Frame *f) {
     for (int k = 0; k < f->inputs.len; k++)
         record_write(f->inputs.v[k], 1);
     for (int k = 0; k < f->code.len; k++) {
         Inst *i = &f->code.v[k];
         record_write(i->dst, k+2);
+        if (i->dst.kind == INDIRECT)
+            record_read(i->dst, -1);
+        record_read(i->a, -1);
+        record_read(i->b, -1);
+        record_read(i->count, -1);
+        if (i->code == I_RETURN)
+            record_read(f->result, k+2);
+        for (int m = 0; m < i->args.len; m++)
+            record_read(i->args.v[m], i->code == I_CALL ? k+2 : -1);
         if (i->code == I_ADDR)
             record_write(i->a, -1);
         if (i->code == I_ASM)
             return; // Inline assembly can also write its arguments.
     }
 
-    // Share a whole slot with an unchanged argument or the preceding
-    // instruction's result. In the latter case no branch can skip the
-    // copy between iterations of a loop.
+    // An unchanged input or the preceding instruction's sole definition
+    // can supply the copy. No branch can skip it between loop iterations.
+    // A temporary used only by the next call or return also needs no
+    // copy. No write can intervene, and earlier aliases are known.
     for (int k = 0; k < f->code.len; k++) {
         Inst *i = &f->code.v[k];
         if (i->code != I_COPY || i->dst.kind != DIRECT || i->a.kind != DIRECT)
@@ -53,7 +80,8 @@ static void share_slots(Frame *f) {
         if (dst->def != k+2 || dst->type != src->type || i->dst.offset ||
             i->a.offset || size_of(i->dst.type) != size_of(dst->type))
             continue;
-        if (src->def == 1 || src->def == k+1)
+        if (src->def == 1 || src->def == k+1 ||
+            (dst->use == k+3 && src->def < k+2))
             dst->alias = src->alias ? src->alias : src;
     }
 }

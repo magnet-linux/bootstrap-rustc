@@ -10,7 +10,7 @@ typedef struct Slot {
     int offset;
     Symbol *storage;
     bool drop_flag, stack;
-    int def;
+    int def, use;             // unique write and sole call/return read
     struct Slot *alias;
     struct Access *accesses;
 } Slot;
