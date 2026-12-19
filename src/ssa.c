@@ -304,6 +304,14 @@ static void rename_slot(SSA *g, Slot *s) {
         Phi phi = g->phis.v[j];
         for (Pred *p = phi.block->preds; p; p = p->next) {
             Basic *b = p->from;
+            // An untouched slot passes through this block unchanged. Its
+            // incoming name can share the successor's phi immediately.
+            if (!b->current || b->current->slot != s) {
+                b->current = phi.value;
+                if (2*b->first < phi.value->start)
+                    phi.value->start = 2*b->first;
+                PUSH(g->phis, ((Phi){b, phi.value}));
+            }
             SSAValue *arg = read_name(g, b, s, 2*b->limit);
             root(arg)->home = root(phi.value);
         }
