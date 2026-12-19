@@ -174,7 +174,9 @@ itself.
   instructions as it writes assembly. For example, a comparison used only
   by the next branch can jump directly on the processor flags. Address-taken
   locals, partial writes, floating-point values and large aggregates stay
-  in memory.
+  in memory. An internal call followed by a return of its result can
+  use a direct jump if all arguments and results fit in registers and the
+  function has no inline assembly or addresses taken of local slots.
 
 Each file in `tests/pass` is compiled, assembled, linked and run. Each file
 in `tests/fail` specifies the expected diagnostic on the first line. The

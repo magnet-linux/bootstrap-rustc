@@ -804,6 +804,7 @@ typedef struct {
 } Abi;
 typedef struct CallLayout {
     Abi abi;
+    bool tail;
     Arg locs[];
 } CallLayout;
 typedef enum { NO_CLASS, SSE, INTEGER_CLASS } Class;
@@ -926,6 +927,20 @@ static void transfer_result(Value v, bool returning) {
     }
 }
 
+static int sret_offset, frame_size;
+static unsigned saved;
+static int saved_offset[NREG];
+
+static void restore_frame(void) {
+    for (int r = BX; r < NREG; r++)
+        if (saved & (1u << r))
+            ins("movq %d(%%rsp), %s", saved_offset[r], regs[r][3]);
+    if (frame_size > 0)
+        ins("addq $%d, %%rsp", frame_size);
+    else if (frame_size < 0)
+        ins("leave");
+}
+
 static void emit_call(Inst *call) {
     Abi a = call->layout->abi;
     Values args = call->args;
@@ -970,6 +985,11 @@ static void emit_call(Inst *call) {
     }
     if (call->a.type->variadic)
         ins("movl $%d, %%eax", a.sse);
+    if (call->layout->tail) {
+        restore_frame();
+        ins("jmp %s", call->a.symbol->name);
+        return;
+    }
     if (call->a.kind == ADDRESS) {
         Symbol *sym = call->a.symbol;
         ins("call %s%s", sym->name, sym->external ? "@PLT" : "");
@@ -980,21 +1000,44 @@ static void emit_call(Inst *call) {
         transfer_result(call->dst, false);
 }
 
-static int sret_offset, frame_size;
-static unsigned saved;
-static int saved_offset[NREG];
+// An internal tail call must pass its arguments and return its result
+// entirely in registers, with exactly the caller's result type.
+static bool tail_call(Frame *f, int k) {
+    Inst *call = &f->code.v[k];
+    Abi a = call->layout->abi;
+    if (a.sret || a.bytes || call->a.kind != ADDRESS || call->a.symbol->external ||
+        k+1 == f->code.len || call[1].code != I_RETURN)
+        return false;
+    Value dst = call->dst, result = call[1].a;
+    if (dst.type != result.type)
+        return false;
+    return !size_of(dst.type) || (dst.kind == DIRECT && result.kind == DIRECT &&
+           dst.slot == result.slot && !dst.offset && !result.offset);
+}
 
 static void prologue(Frame *f, SSAValue **starts) {
     int size = 0, align = 16;
-    bool leaf = true;
+    // Never release the frame early if a pointer into it could escape.
+    bool leaf = true, exposed = false;
+    for (int i = 0; i < f->code.len; i++) {
+        Inst *op = &f->code.v[i];
+        if ((op->code == I_ADDR && op->a.kind == DIRECT) || op->code == I_ASM) {
+            exposed = true;
+            break;
+        }
+    }
     for (int i = 0; i < f->code.len; i++) {
         Inst *call = &f->code.v[i];
-        if (clobbers(call))
-            leaf = false;
-        if (call->code != I_CALL)
+        if (call->code != I_CALL) {
+            if (clobbers(call))
+                leaf = false;
             continue;
+        }
         call->layout = call_layout(call->dst.type, call->args, 2*i+1);
         Abi a = call->layout->abi;
+        call->layout->tail = !exposed && tail_call(f, i);
+        if (!call->layout->tail)
+            leaf = false;
         if (a.align > align)
             align = a.align;
         if (a.bytes > size)
@@ -1082,13 +1125,7 @@ static void epilogue(Value v) {
     } else {
         transfer_result(v, true);
     }
-    for (int r = BX; r < NREG; r++)
-        if (saved & (1u << r))
-            ins("movq %d(%%rsp), %s", saved_offset[r], regs[r][3]);
-    if (frame_size > 0)
-        ins("addq $%d, %%rsp", frame_size);
-    else if (frame_size < 0)
-        ins("leave");
+    restore_frame();
     ins("ret");
 }
 
@@ -1223,7 +1260,11 @@ void assembly(Frame *f, FILE *stream) {
             if (i->dst.kind)
                 store(i->dst, AX);
             break;
-        case I_CALL: emit_call(i); break;
+        case I_CALL:
+            emit_call(i);
+            if (i->layout->tail)
+                n++;
+            break;
         case I_RETURN: epilogue(i->a); break;
         case I_ABORT: ins("ud2"); break;
         }
