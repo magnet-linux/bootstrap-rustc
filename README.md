@@ -1,9 +1,27 @@
-# brc
+# bootstrap-rustc
 
-brc is a Rust compiler written in C11. Its only target is the subset of Rust
-needed to bootstrap rustc 1.100.1 on x86-64 GNU/Linux. It reads a whole
-program with its dependencies and emits GNU assembler text directly.
-Neither rustc nor Cargo is a build prerequisite.
+`brc` is a small Rust compiler written in C11. It implements the subset of
+Rust needed to bootstrap rustc 1.100.1 on x86-64 GNU/Linux. It reads a whole
+program with its dependencies and emits GNU assembler text directly. The
+bootstrap starts without an installed rustc or Cargo.
+
+## Source releases
+
+Each [release](https://github.com/magnet-linux/bootstrap-rustc/releases)
+includes a source tarball and its SHA-256 checksum. For a package recipe,
+pin the uploaded tarball by URL and digest. It extracts to a single
+versioned directory. For example, with the two files for 0.1.0 in the
+current directory, run
+
+```sh
+sha256sum -c bootstrap-rustc-0.1.0.tar.gz.sha256
+tar -xzf bootstrap-rustc-0.1.0.tar.gz
+cd bootstrap-rustc-0.1.0
+```
+
+The Rust source distribution is a separate input. The supported host and
+target are both `x86_64-unknown-linux-gnu` (glibc). The bootstrap does not
+yet support musl.
 
 ## Build and test
 
@@ -181,3 +199,7 @@ itself.
 Each file in `tests/pass` is compiled, assembled, linked and run. Each file
 in `tests/fail` specifies the expected diagnostic on the first line. The
 test runner checks for exit status 1, the diagnostic and empty stdout.
+
+## License
+
+bootstrap-rustc is distributed under the [BSD 2-Clause License](LICENSE).
